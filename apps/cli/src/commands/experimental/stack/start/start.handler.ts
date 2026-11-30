@@ -13,7 +13,10 @@ import {
   type StackServiceView,
 } from "../stack-summary.ts";
 import { gray } from "../../../../command-internal/colors.ts";
-import { currentShellPlatform } from "../../../../command-internal/shell-quote.ts";
+import {
+  currentShellPlatform,
+  shellQuoteArgument,
+} from "../../../../command-internal/shell-quote.ts";
 import { withProjectFunctionsConfig } from "../../../../command-internal/stack-functions-env.ts";
 import { statusEnvPointer } from "./start-summary.format.ts";
 import {
@@ -51,7 +54,10 @@ import {
 } from "../../../../command-internal/config-advice.ts";
 import { loadConfigFileRef } from "../../../../command-internal/config-file-ref.ts";
 import { readDbConfig } from "../../../../command-internal/db-config.read.ts";
-import { catalogDatabaseServices } from "../../../../command-internal/stack-catalog-setup.ts";
+import {
+  catalogDatabaseServices,
+  catalogSetupSuggestion,
+} from "../../../../command-internal/stack-catalog-setup.ts";
 import {
   applyStackWebhooksOnly,
   initializeStackDatabase,
@@ -157,26 +163,37 @@ const portConflictSuggestion = (
 interface StackErrorOptions {
   readonly portSaved?: boolean;
   readonly configFile?: ConfigFileRef;
+  /** The command that creates a stack on the native runtime, offered when containers cannot reach the host. */
+  readonly nativeStart?: string | undefined;
 }
 
 const stackError = (
   cause: { readonly message: string } & Partial<Pick<StackError, "outcomes" | "conflict">>,
   members: ReadonlyArray<{ readonly id?: string; readonly service: string }> = [],
   requested: ReadonlyArray<{ readonly service: string; readonly endpoints?: unknown }> = [],
-  { portSaved = false, configFile = DEFAULT_CONFIG_FILE }: StackErrorOptions = {},
+  { portSaved = false, configFile = DEFAULT_CONFIG_FILE, nativeStart }: StackErrorOptions = {},
 ) => {
   const detail = failedOutcomesDetail(cause, (id) => {
     const service = members.find((member) => member.id === id)?.service;
     return service === undefined ? id : `${service} (${id})`;
   });
+  const unreachable = catalogSetupSuggestion(cause);
+  const portConflict = portConflictSuggestion(cause.conflict, requested, portSaved, configFile);
+  const nativeOffer =
+    portConflict === undefined && unreachable !== undefined && nativeStart !== undefined
+      ? `${unreachable} Or start a new stack on the native runtime, which needs no container networking. In Bash or Zsh: \`${nativeStart}\`.`
+      : undefined;
   const suggestion =
-    portConflictSuggestion(cause.conflict, requested, portSaved, configFile) ??
+    portConflict ??
+    nativeOffer ??
+    unreachable ??
     sharedMemorySuggestion(`${cause.message}\n${detail ?? ""}`);
   return new StackCommandStartError({
     reason: "stack",
     message: cause.message,
     ...(detail === undefined ? {} : { detail }),
     ...(suggestion === undefined ? {} : { suggestion }),
+    ...(nativeOffer === undefined ? {} : { suggestsCommand: true }),
     cause,
   });
 };
@@ -1113,19 +1130,52 @@ export const stackStart = Effect.fn("experimental.stack.start")(function* (flags
             experimental: yield* resolveExperimentalWithProjectEnv({ ...toml.projectEnv }),
           }
         : undefined;
+      /* A command for POSIX shells, labelled so; it keeps a shell-only stack opt-in, this project and its exclusions. */
+      const nativeStart = `SUPABASE_EXPERIMENTAL_STACK=1 supabase start ${[
+        "--workdir",
+        target.projectRoot,
+        "--stack",
+        "native",
+        "--runtime",
+        "native",
+        ...(exclusions.length === 0 ? [] : ["--exclude", exclusions.join(",")]),
+      ]
+        .map((argument) => shellQuoteArgument(argument, "posix"))
+        .join(" ")}`;
       yield* initializeStackDatabase({
         target: {
           stack,
           database,
           databaseServices: catalogDatabaseServices(requested),
           selection: config.selection,
+          /* A failed first start removes a database it created; a database that already existed stays. */
+          automaticPort:
+            initialComposition && !existingServices.some(({ id }) => id === database.id)
+              ? "configurable"
+              : "kept",
         },
         ...(migrations === undefined
           ? {}
           : { overlay: projectCatalogOverlay(toml, target.projectRoot), migrations }),
       }).pipe(
         Effect.tapError((error) => starting.fail(error.message)),
-        Effect.mapError(stackError),
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            /* The command must create a new stack; a saved stack of that name would keep its own runtime and services. */
+            const offered =
+              defaultRuntime({ os: runtime.platform, arch: runtime.arch }) === "native" &&
+              catalogSetupSuggestion(error) !== undefined &&
+              (yield* stackApi
+                .find({ stateRoot, projectRoot: target.projectRoot, name: "native" })
+                .pipe(
+                  Effect.map(Option.isNone),
+                  Effect.orElseSucceed(() => false),
+                ));
+            return yield* stackError(error, [], [], {
+              nativeStart: offered ? nativeStart : undefined,
+            });
+          }),
+        ),
       );
     }
     if (!initialComposition)

@@ -3,6 +3,7 @@ import {
   actionability,
   causeDeclaration,
   type CliErrorActionabilityDeclaration,
+  CliSuggestionType,
   ErrorActionabilityId,
   unclassifiedStackFailureActionability,
 } from "../../../../shared/telemetry/error-actionability.ts";
@@ -46,6 +47,8 @@ export class StackCommandStartError extends Data.TaggedError("ExperimentalStackS
   readonly message: string;
   readonly detail?: string;
   readonly suggestion?: string;
+  /* Set when containers cannot reach the database and the suggestion adds a command to run. */
+  readonly suggestsCommand?: boolean;
   readonly cause?: unknown;
 }> {
   get [ErrorActionabilityId](): CliErrorActionabilityDeclaration {
@@ -79,7 +82,9 @@ export class StackCommandStartError extends Data.TaggedError("ExperimentalStackS
       case "seed":
         return { ...actionability.seedBuckets, fingerprint_suffix: "seed_buckets" };
       case "stack":
-        return causeDeclaration(this.cause) ?? unclassifiedStackFailureActionability(this.cause);
+        return this.suggestsCommand === true
+          ? { ...actionability.dbConnection, suggestion_type: CliSuggestionType.RunCommand }
+          : (causeDeclaration(this.cause) ?? unclassifiedStackFailureActionability(this.cause));
     }
   }
 }

@@ -16,7 +16,13 @@ import {
   Stream,
 } from "effect";
 import { FetchHttpClient } from "effect/http";
-import { create, StackError, type Stack } from "@supabase/stack/effect";
+import {
+  create,
+  StackError,
+  type DatabaseInstance,
+  type PostgresCommandOptions,
+  type Stack,
+} from "@supabase/stack/effect";
 import { postgres } from "@supabase/stack/commands";
 import { mockOutput } from "../../tests/helpers/mocks.ts";
 import type { Command } from "@supabase/stack/commands";
@@ -25,6 +31,7 @@ import { parseConnectionString } from "./db-config.parse.ts";
 import { DbConnection, type DbSession } from "./db-connection.service.ts";
 import { dbConnectionLayer } from "./db-connection.sql-pg.layer.ts";
 import { stackCatalogSetupLayer, StackCatalogSetup } from "./stack-catalog-setup.ts";
+import { causeDeclaration } from "../shared/telemetry/error-actionability.ts";
 import { destroyTestStack } from "../../tests/helpers/stack-cleanup.ts";
 import { stackArtifactCacheRoot } from "../../tests/helpers/stack-artifacts.ts";
 import { selection } from "../../tests/helpers/pins.ts";
@@ -240,14 +247,38 @@ describe("stack catalog setup", { timeout: 180_000 }, () => {
                       expect((yield* instance.status).lifecycle).toBe("stopped");
                   }
 
+                  /* The probe and its diagnostic must name the port of the runtime database URL. */
+                  const runtimeDatabase = yield* parseConnectionString(databaseUrl);
+                  if (runtimeDatabase === undefined)
+                    return yield* Effect.die("runtime database URL unparseable");
                   const runControlledSetup = Effect.fn("StackCatalogSetup.integration.controlled")(
-                    function* (mode: "failure" | "interruption") {
+                    function* (
+                      mode:
+                        | "failure"
+                        | "unreachable"
+                        | "refused"
+                        | "pinned"
+                        | "configurable"
+                        | "renewed"
+                        | "unknown"
+                        | "exited"
+                        | "mixed"
+                        | "rejected"
+                        | "closed"
+                        | "silent"
+                        | "interruption",
+                    ) {
                       const storageReady = yield* Deferred.make<void>();
                       const authReady = yield* Deferred.make<void>();
                       const releaseStorage = yield* Deferred.make<void>();
                       const releaseAuth = yield* Deferred.make<void>();
                       const temporaryDirectory = yield* Ref.make<string | undefined>(undefined);
                       const dispatched: Array<{ type: string; image: string }> = [];
+                      const rechecks: Array<{
+                        image: string;
+                        args: ReadonlyArray<string> | undefined;
+                        env: Readonly<Record<string, string>> | undefined;
+                      }> = [];
                       const selected = {
                         ...selection,
                         auth: { ...selection.auth, image: "registry.test/auth@sha256:selected" },
@@ -260,9 +291,54 @@ describe("stack catalog setup", { timeout: 180_000 }, () => {
                         ...stack,
                         commands: {
                           ...stack.commands,
-                          run: (invocation: Command) => {
-                            if (!("type" in invocation))
-                              return Effect.die("postgres command is not used in this fixture");
+                          run: <E, R>(
+                            invocation: Command,
+                            options?: Partial<PostgresCommandOptions<E, R>>,
+                          ) => {
+                            /* This is the connection recheck that follows a failed setup job. */
+                            if (!("type" in invocation)) {
+                              rechecks.push({
+                                image: invocation.pin.image,
+                                args: options?.args,
+                                env: options?.env,
+                              });
+                              const port = options?.env?.["PGPORT"];
+                              const server = `psql: error: connection to server at "host.supabase.internal" (172.17.0.1), port ${port} failed:`;
+                              const ipv6 = `connection to server at "host.supabase.internal" (fd00::1), port ${port} failed:`;
+                              /* Both addresses time out on Docker's default bridge. */
+                              const bridgeTimeout = `${server} timeout expired\n${ipv6} timeout expired\n`;
+                              const psqlStderr = {
+                                failure: undefined,
+                                interruption: undefined,
+                                unreachable: bridgeTimeout,
+                                pinned: bridgeTimeout,
+                                configurable: bridgeTimeout,
+                                renewed: bridgeTimeout,
+                                unknown: bridgeTimeout,
+                                /* These dial failures come with another exit status, so the job's error stays. */
+                                exited: bridgeTimeout,
+                                /* This address is another runtime's gateway, where the ufw example does not apply. */
+                                refused: `psql: error: connection to server at "host.supabase.internal" (10.88.0.1), port ${port} failed: Connection refused\n`,
+                                /* One address answered with an authentication request, so the dial is not what failed. */
+                                mixed: `${server} timeout expired\n${ipv6} fe_sendauth: no password supplied\n`,
+                                rejected: `${server} fe_sendauth: no password supplied\n`,
+                                /* The stack proxy accepted the connection, then lost its backend. */
+                                closed: `${server} server closed the connection unexpectedly\n\tThis probably means the server terminated abnormally\n`,
+                                silent: "",
+                              }[mode];
+                              return (
+                                psqlStderr === undefined
+                                  ? Effect.void
+                                  : (options?.stderr?.(new TextEncoder().encode(psqlStderr)) ??
+                                    Effect.void)
+                              ).pipe(
+                                Effect.as({
+                                  jobId: "controlled-recheck",
+                                  exitCode:
+                                    psqlStderr === undefined ? 0 : mode === "exited" ? 1 : 2,
+                                }),
+                              );
+                            }
                             if ("pin" in invocation)
                               dispatched.push({
                                 type: invocation.type,
@@ -292,14 +368,51 @@ describe("stack catalog setup", { timeout: 180_000 }, () => {
                           },
                         },
                       };
+                      /* A database created with a numbered port reports it as fixed. */
+                      const pinnedDatabase: DatabaseInstance = {
+                        ...database,
+                        status: database.status.pipe(
+                          Effect.map((observed) =>
+                            observed.config.service === "database"
+                              ? {
+                                  ...observed,
+                                  config: {
+                                    ...observed.config,
+                                    endpoints: { sql: { port: runtimeDatabase.port } },
+                                  },
+                                }
+                              : observed,
+                          ),
+                        ),
+                      };
+                      /* A database whose status cannot be read leaves its port's lifetime unknown. */
+                      const silentDatabase: DatabaseInstance = {
+                        ...database,
+                        status: Effect.fail(
+                          new StackError({
+                            operation: "status",
+                            message: "controlled status failure",
+                          }),
+                        ),
+                      };
                       const beforeOutput = callOutput.stderrText;
                       const run = setup
                         .apply({
                           target: {
                             stack: controlledStack,
-                            database,
+                            database:
+                              mode === "pinned"
+                                ? pinnedDatabase
+                                : mode === "unknown"
+                                  ? silentDatabase
+                                  : database,
                             databaseServices: ["auth", "storage"],
                             selection: selected,
+                            ...(mode === "unreachable" || mode === "refused"
+                              ? { automaticPort: "kept" as const }
+                              : mode === "configurable" || mode === "unknown"
+                                ? { automaticPort: "configurable" as const }
+                                : {}),
                           },
                           overlay: {
                             webhooks: "disabled",
@@ -312,10 +425,57 @@ describe("stack catalog setup", { timeout: 180_000 }, () => {
                         })
                         .pipe(Effect.provide(callOutput.layer));
 
-                      if (mode === "failure") {
+                      if (mode !== "interruption") {
                         const result = yield* Effect.result(run);
                         expect(Result.isFailure(result)).toBe(true);
-                        if (Result.isFailure(result))
+                        /* Native jobs share the host's address, so only containers are rechecked. */
+                        if (
+                          Result.isFailure(result) &&
+                          (mode === "unreachable" ||
+                            mode === "refused" ||
+                            mode === "pinned" ||
+                            mode === "configurable" ||
+                            mode === "renewed" ||
+                            mode === "unknown") &&
+                          runtime === "docker"
+                        ) {
+                          const port = runtimeDatabase.port;
+                          const lines =
+                            mode === "refused"
+                              ? `psql: error: connection to server at "host.supabase.internal" (10.88.0.1), port ${port} failed: Connection refused`
+                              : `psql: error: connection to server at "host.supabase.internal" (172.17.0.1), port ${port} failed: timeout expired\nconnection to server at "host.supabase.internal" (fd00::1), port ${port} failed: timeout expired`;
+                          /* The ufw example is printed only for a port a rerun dials again, and only when the failed address is Docker's default bridge. */
+                          const ufw =
+                            mode === "refused"
+                              ? ""
+                              : ` (with ufw, when Docker's default bridge is docker0 on 172.17.0.0/16: \`sudo ufw allow in on docker0 from 172.17.0.0/16 to 172.17.0.1 port ${port} proto tcp\`)`;
+                          const cause =
+                            "One common cause is a host firewall that blocks traffic from containers to this machine.";
+                          const databaseOnly =
+                            "This covers the database only; a service that calls another port on this machine, such as Auth sending mail, needs the same for that port.";
+                          expect(result.failure).toMatchObject({
+                            message: `containers could not connect to the database through host.supabase.internal:${port}\n${lines}`,
+                            suggestion:
+                              mode === "unknown"
+                                ? `${cause} Allow TCP connections from containers to this machine, then rerun the command.`
+                                : mode === "renewed"
+                                  ? `${cause} Port ${port} was assigned automatically and can change on every run, so a rule for that port alone may not help. Allow TCP connections from containers to this machine, then rerun the command.`
+                                  : mode === "configurable"
+                                    ? `${cause} Port ${port} was assigned automatically, and a rerun can pick a different one. To keep it, set \`db.port\` to ${port} in the project config; stacks that use the same port cannot run at the same time. Then allow TCP connections from containers to port ${port} on this machine${ufw}, and rerun the command. ${databaseOnly}`
+                                    : `${cause} Allow TCP connections from containers to port ${port} on this machine${ufw}. ${databaseOnly}`,
+                          });
+                          expect(causeDeclaration(result.failure)).toMatchObject({
+                            error_category: "db_connection",
+                            /* Only a printed ufw example counts as a command; other advice is firewall configuration. */
+                            suggestion_type:
+                              mode === "refused" || mode === "renewed" || mode === "unknown"
+                                ? "update_config"
+                                : "run_command",
+                          });
+                          expect(causeDeclaration(result.failure)).not.toHaveProperty(
+                            "suggested_command",
+                          );
+                        } else if (Result.isFailure(result))
                           expect(result.failure.message).toContain(
                             "controlled Auth initialization failure",
                           );
@@ -328,6 +488,25 @@ describe("stack catalog setup", { timeout: 180_000 }, () => {
                         expect(Exit.hasInterrupts(exit)).toBe(true);
                       }
 
+                      expect(rechecks).toEqual(
+                        runtime === "docker" && mode !== "interruption"
+                          ? [
+                              {
+                                image: selected.database.image,
+                                /* The probe has no password to send or prompt for, so a server it reaches answers by asking for one. */
+                                args: ["--no-password", "--command", ""],
+                                env: {
+                                  PGHOST: "host.supabase.internal",
+                                  PGPORT: String(runtimeDatabase.port),
+                                  PGUSER: expect.any(String),
+                                  /* The timeout is above the stack proxy's backend dial bound. */
+                                  PGCONNECT_TIMEOUT: "12",
+                                  LC_ALL: "C",
+                                },
+                              },
+                            ]
+                          : [],
+                      );
                       expect(dispatched.toSorted((a, b) => a.type.localeCompare(b.type))).toEqual([
                         { type: "auth.initialize", image: selected.auth.image },
                         { type: "storage.initialize", image: selected.storage.image },
@@ -345,6 +524,17 @@ describe("stack catalog setup", { timeout: 180_000 }, () => {
                   );
 
                   yield* runControlledSetup("failure");
+                  yield* runControlledSetup("unreachable");
+                  yield* runControlledSetup("refused");
+                  yield* runControlledSetup("pinned");
+                  yield* runControlledSetup("configurable");
+                  yield* runControlledSetup("renewed");
+                  yield* runControlledSetup("unknown");
+                  yield* runControlledSetup("exited");
+                  yield* runControlledSetup("mixed");
+                  yield* runControlledSetup("rejected");
+                  yield* runControlledSetup("closed");
+                  yield* runControlledSetup("silent");
                   yield* runControlledSetup("interruption");
                 }),
               destroyTestStack,

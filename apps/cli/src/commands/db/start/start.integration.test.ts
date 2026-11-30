@@ -61,6 +61,7 @@ import type { ArtifactPin } from "@supabase/stack/internal/artifacts";
 import {
   StackCatalogSetup,
   StackCatalogSetupError,
+  type StackCatalogSetupInput,
 } from "../../../command-internal/stack-catalog-setup.ts";
 import {
   StackError,
@@ -2547,6 +2548,40 @@ describe("db start stack backend", () => {
           /`supabase stack list`.*`supabase stack stop --stack <id>`.*`supabase stack prune --dry-run`/,
         ),
       });
+    });
+  });
+
+  it.effect("points at a host firewall when containers cannot reach the stack database", () => {
+    const { layer } = setup();
+    const fixture = stackFixture(false);
+    const unreachable = new StackCatalogSetupError({
+      message: "containers cannot reach the database through host.supabase.internal:54322",
+      suggestion: "One common cause is a host firewall.",
+    });
+    const automaticPorts: Array<StackCatalogSetupInput["target"]["automaticPort"]> = [];
+    return Effect.gen(function* () {
+      const error = yield* dbStart(DEFAULT_FLAGS).pipe(
+        Effect.provideService(StackCatalogSetup, {
+          apply: ({ target }) =>
+            Effect.sync(() => automaticPorts.push(target.automaticPort)).pipe(
+              Effect.andThen(Effect.fail(unreachable)),
+            ),
+        }),
+        Effect.provide(
+          Layer.mergeAll(
+            layer,
+            stackBackendLayer("stack"),
+            stackLayer(tempRoot.current, fixture, false),
+          ),
+        ),
+        Effect.flip,
+      );
+      expect(error).toMatchObject({
+        message: `failed to start local database: ${unreachable.message}`,
+        suggestion: unreachable.suggestion,
+      });
+      /* The failure removes the new database, so a rerun creates one that takes `db.port` from config. */
+      expect(automaticPorts).toEqual(["configurable"]);
     });
   });
 

@@ -105,6 +105,7 @@ import { projectStateModeLayer } from "../../../shared/config/project-state-mode
 import { StackApi } from "../../../command-internal/stack-api.ts";
 import {
   StackCatalogSetup,
+  StackCatalogSetupError,
   type StackCatalogSetupInput,
 } from "../../../command-internal/stack-catalog-setup.ts";
 import {
@@ -136,7 +137,10 @@ import { dbReset } from "./reset.handler.ts";
 import type { DbResetFlags } from "./reset.command.ts";
 import { database15, selection } from "../../../../tests/helpers/pins.ts";
 import { seedLock, unbundled } from "../../../../tests/helpers/stack-lock.ts";
-import { classifyCliErrorActionability } from "../../../shared/telemetry/error-actionability.ts";
+import {
+  causeDeclaration,
+  classifyCliErrorActionability,
+} from "../../../shared/telemetry/error-actionability.ts";
 import { runtimeInfoLayer } from "../../../shared/runtime/runtime-info.layer.ts";
 
 const LIST_MIGRATIONS =
@@ -1528,6 +1532,43 @@ describe("db reset", () => {
         // No `[storage.buckets]`/`[storage.vector.buckets]` configured, so there is nothing to
         // skip even though this fixture's storage capability defaults to "stopped".
         expect(out.stderrText).not.toContain("skipped seeding storage buckets");
+      });
+    });
+
+    it.effect("points at a host firewall when containers cannot reach the stack database", () => {
+      const { layer } = setup(tmp.current, {
+        toml: 'project_id = "test"\n',
+        args: ["db", "reset"],
+        isLocal: true,
+        stackBackend: true,
+      });
+      const unreachable = new StackCatalogSetupError({
+        message: "containers cannot reach the database through host.supabase.internal:54322",
+        suggestion: "One common cause is a host firewall.",
+        /* A remedy with a host command, which the reset error's own fallback would not report. */
+        suggestsCommand: true,
+      });
+      const automaticPorts: Array<StackCatalogSetupInput["target"]["automaticPort"]> = [];
+      return Effect.gen(function* () {
+        const error = yield* dbReset(DEFAULT_FLAGS).pipe(
+          Effect.provideService(StackCatalogSetup, {
+            apply: ({ target }) =>
+              Effect.sync(() => automaticPorts.push(target.automaticPort)).pipe(
+                Effect.andThen(Effect.fail(unreachable)),
+              ),
+          }),
+          Effect.provide(layer),
+          Effect.flip,
+        );
+        /* The setup failure stays the cause, and classifies the error. */
+        expect(error).toMatchObject({
+          message: unreachable.message,
+          suggestion: unreachable.suggestion,
+          cause: unreachable,
+        });
+        expect(causeDeclaration(error)).toMatchObject({ suggestion_type: "run_command" });
+        /* A reset keeps its database, so a rerun dials the same port. */
+        expect(automaticPorts).toEqual(["kept"]);
       });
     });
 

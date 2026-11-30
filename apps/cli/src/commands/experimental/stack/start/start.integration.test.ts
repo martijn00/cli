@@ -16,6 +16,7 @@ import {
   Stdio,
   Stream,
 } from "effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import {
   DEFAULT_LOCAL_DATABASE_PASSWORD,
   DEFAULT_LOCAL_JWT_SECRET,
@@ -47,6 +48,7 @@ import {
   mockCommandSettings,
   mockTelemetryStateTracked,
   withConfigEnv,
+  withEmptyConfigEnv,
   withEnvVar,
 } from "../../../../../tests/helpers/command-mocks.ts";
 import { containerEngineSpawner } from "../../../../../tests/helpers/child-process-spawner.ts";
@@ -79,7 +81,13 @@ import {
   type DbSession,
 } from "../../../../command-internal/db-connection.service.ts";
 import { writeProjectLink } from "../../../../shared/config/project-link.ts";
-import { StackCatalogSetup } from "../../../../command-internal/stack-catalog-setup.ts";
+import {
+  StackCatalogSetup,
+  StackCatalogSetupError,
+  type StackCatalogSetupInput,
+} from "../../../../command-internal/stack-catalog-setup.ts";
+import { shellQuoteArgument } from "../../../../command-internal/shell-quote.ts";
+import { resolveProjectStateSelection } from "../../../../command-internal/stack-backend.ts";
 import { DebugFlag, ExperimentalFlag, YesFlag } from "../../../../command-internal/global-flags.ts";
 import { CommandPlatformApiFactory } from "../../../../auth/command-platform-api-factory.service.ts";
 import { causeDeclaration } from "../../../../shared/telemetry/error-actionability.ts";
@@ -1405,6 +1413,159 @@ describe("experimental stack start", () => {
       }).pipe(Effect.provide([BunServices.layer, BunCrypto.layer])),
   );
 
+  it.effect("points at a host firewall when containers cannot reach the stack database", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* lockProject();
+      /* The selected stack's checkout differs from the working directory, and needs quoting. */
+      const checkout = `${root}/other checkout's`;
+      yield* fs.makeDirectory(`${checkout}/supabase`, { recursive: true });
+      yield* setConfig(checkout, "");
+      const unreachable = new StackCatalogSetupError({
+        message: "containers cannot reach the database through host.supabase.internal:54322",
+        suggestion: "One common cause is a host firewall.",
+      });
+      const lookups: Array<unknown> = [];
+      const automaticPorts: Array<StackCatalogSetupInput["target"]["automaticPort"]> = [];
+      /* A Docker stack, on a host that ships native artifacts (linux) or not (win32), started without two capabilities. */
+      const start = (platform: NodeJS.Platform = "linux", savedNative?: "native" | "docker") => {
+        const fixture = fakeStack();
+        return stackStart(flags(["studio", "functions"])).pipe(
+          Effect.provideService(StackCatalogSetup, {
+            apply: ({ target }) =>
+              Effect.sync(() => automaticPorts.push(target.automaticPort)).pipe(
+                Effect.andThen(Effect.fail(unreachable)),
+              ),
+          }),
+          Effect.provide(
+            Layer.mergeAll(
+              layers(
+                root,
+                fixture,
+                mockOutput(),
+                true,
+                false,
+                mockRuntimeInfo({ platform, arch: "x64" }),
+              ),
+              Layer.succeed(StackTargetResolver, {
+                resolve: () =>
+                  Effect.succeed({
+                    projectRoot: checkout,
+                    id: fixture.stack.id,
+                    runtime: "docker" as const,
+                    hostRunning: fixture.hostRunning,
+                  }),
+              }),
+              /* A saved stack of the printed name, which keeps its own runtime. */
+              Layer.succeed(StackApi, {
+                create: () => Effect.die("create must not run"),
+                open: () => Effect.succeed(fixture.stack),
+                discover: () => Effect.succeed([]),
+                find: (options) =>
+                  Effect.sync(() => {
+                    lookups.push(options);
+                    return savedNative === undefined
+                      ? Option.none()
+                      : Option.some({
+                          definition: {
+                            id: "c".repeat(64),
+                            identity: {
+                              projectRoot: checkout,
+                              branchContext: "ordinary-workspace",
+                              stackName: "native",
+                            },
+                            runtime: savedNative,
+                            instances: [],
+                            composition: { members: [], dependencies: [] },
+                            lifetime: "detached" as const,
+                          },
+                          host: undefined,
+                        });
+                  }),
+                findDeleted: () => Effect.die("identity not used"),
+              }),
+            ),
+          ),
+          Effect.flip,
+        );
+      };
+      /* The printed command keeps the exclusions, in capability order. */
+      const argv = [
+        "start",
+        "--workdir",
+        checkout,
+        "--stack",
+        "native",
+        "--runtime",
+        "native",
+        "--exclude",
+        "functions,studio",
+      ];
+      const command = `SUPABASE_EXPERIMENTAL_STACK=1 supabase ${argv.map((argument) => shellQuoteArgument(argument, "posix")).join(" ")}`;
+
+      const offered = `${unreachable.suggestion} Or start a new stack on the native runtime, which needs no container networking. In Bash or Zsh: \`${command}\`.`;
+
+      const error = yield* start();
+      expect(error).toBeInstanceOf(StackCommandStartError);
+      expect(error).toMatchObject({ message: unreachable.message, suggestion: offered });
+      /* The printed native command counts as a command to run, though the cause offers none. */
+      expect(causeDeclaration(error)).toMatchObject({
+        has_suggestion: true,
+        suggestion_type: "run_command",
+      });
+      expect(lookups).toEqual([expect.objectContaining({ projectRoot: checkout, name: "native" })]);
+      /* A saved stack of that name would start with its own runtime and services, so no command is offered. */
+      expect(yield* start("linux", "native")).toMatchObject({
+        suggestion: unreachable.suggestion,
+      });
+      expect(yield* start("linux", "docker")).toMatchObject({
+        suggestion: unreachable.suggestion,
+      });
+      lookups.length = 0;
+      const withoutNative = yield* start("win32");
+      expect(withoutNative).toMatchObject({ suggestion: unreachable.suggestion });
+      expect(causeDeclaration(withoutNative)).toMatchObject({ suggestion_type: "update_config" });
+      expect(lookups).toEqual([]);
+      /* Each first start removes the database it created, so a rerun creates one that takes `db.port` from config. */
+      expect(automaticPorts).toEqual(Array.from({ length: 4 }, () => "configurable"));
+
+      /* On a POSIX host, Bash runs the printed command with this opt-in and these arguments. */
+      if (process.platform !== "win32") {
+        const suggestion = error instanceof StackCommandStartError ? error.suggestion : undefined;
+        const printed = /In Bash or Zsh: `([^`]+)`/.exec(suggestion ?? "")?.[1] ?? "";
+        const stub = `supabase() { printf '%s\\n' "\${SUPABASE_EXPERIMENTAL_STACK-unset}" "$@"; }`;
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const child = yield* spawner.spawn(
+          ChildProcess.make(
+            "bash",
+            ["-c", `unset SUPABASE_EXPERIMENTAL_STACK\n${stub}\n${printed}`],
+            {
+              stdin: "ignore",
+              stderr: "inherit",
+            },
+          ),
+        );
+        const [exitCode, received] = yield* Effect.all(
+          [child.exitCode, Stream.mkString(Stream.decodeText(child.stdout))],
+          { concurrency: "unbounded" },
+        );
+        expect(exitCode).toBe(0);
+        expect(received).toBe(`${["1", ...argv].join("\n")}\n`);
+      }
+      const elsewhere = yield* fs.makeTempDirectoryScoped({ prefix: "stack-start-elsewhere-" });
+      /* From another directory, the printed arguments choose the stack backend. Only the given env is visible, so a developer's own opt-in cannot leak in. */
+      const select = (env: Readonly<Record<string, string>>) =>
+        withEmptyConfigEnv(
+          withConfigEnv(env, resolveProjectStateSelection({ args: argv, cwd: elsewhere })),
+        ).pipe(Effect.map(({ stackBackend }) => stackBackend));
+      expect(yield* select({ SUPABASE_EXPERIMENTAL_STACK: "1" })).toBe("stack");
+      expect(yield* select({})).toBe("legacy");
+      yield* setConfig(checkout, "[experimental]\nstack = true\n");
+      expect(yield* select({})).toBe("stack");
+      expect(yield* select({ SUPABASE_EXPERIMENTAL_STACK: "1" })).toBe("stack");
+    }).pipe(Effect.provide([BunServices.layer, BunCrypto.layer])),
+  );
+
   it.effect("loads Functions env only when Functions are selected", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -1562,13 +1723,26 @@ describe("experimental stack start", () => {
       yield* fs.makeDirectory(`${root}/supabase`, { recursive: true });
       yield* fs.writeFileString(`${root}/supabase/config.toml`, 'project_id = "overlay-once"\n');
       const fixture = fakeStack();
+      const automaticPorts: Array<StackCatalogSetupInput["target"]["automaticPort"]> = [];
+      const recordingCatalog = Effect.provideService(StackCatalogSetup, {
+        apply: ({ target, overlay }) =>
+          Effect.sync(() => {
+            fixture.applyCatalog(overlay !== undefined);
+            automaticPorts.push(target.automaticPort);
+          }),
+      });
 
-      yield* stackStart(flags(["storage"])).pipe(Effect.provide(layers(root, fixture)));
+      yield* stackStart(flags(["storage"])).pipe(
+        recordingCatalog,
+        Effect.provide(layers(root, fixture)),
+      );
       yield* fixture.stack.composition.stop;
-      yield* stackStart(flags()).pipe(Effect.provide(layers(root, fixture)));
+      yield* stackStart(flags()).pipe(recordingCatalog, Effect.provide(layers(root, fixture)));
 
       expect(fixture.members.some(({ service }) => service === "storage")).toBe(true);
       expect(fixture.catalogOverlays).toEqual([true, false]);
+      /* A later start keeps the saved database, so a rerun dials its port again. */
+      expect(automaticPorts).toEqual(["configurable", "kept"]);
     }).pipe(Effect.provide([BunServices.layer, BunCrypto.layer])),
   );
 

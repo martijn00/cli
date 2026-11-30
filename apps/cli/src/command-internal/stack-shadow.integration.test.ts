@@ -26,8 +26,14 @@ import { DbConnection } from "./db-connection.service.ts";
 import { dbConnectionLayer } from "./db-connection.sql-pg.layer.ts";
 import { loadLocalProjectContext } from "./local-project-context.ts";
 import { StackApi, stackApiLayer } from "./stack-api.ts";
-import { StackCatalogSetup, stackCatalogSetupLayer } from "./stack-catalog-setup.ts";
+import {
+  StackCatalogSetup,
+  StackCatalogSetupError,
+  type StackCatalogSetupInput,
+  stackCatalogSetupLayer,
+} from "./stack-catalog-setup.ts";
 import { parseConnectionString } from "./db-config.parse.ts";
+import { causeDeclaration } from "../shared/telemetry/error-actionability.ts";
 import {
   stackAcquireShadowDatabase,
   stackMigrateShadow,
@@ -51,7 +57,7 @@ const recordingApi = (
   handles: Stack[],
   restoreFailures = 0,
   warmReadyFailures = 0,
-  startFailure?: string,
+  databaseStart?: Effect.Effect<void, StackError>,
 ) =>
   Layer.effect(
     StackApi,
@@ -73,10 +79,7 @@ const recordingApi = (
                 const restored = yield* Ref.make(false);
                 return {
                   ...instance,
-                  start:
-                    startFailure === undefined
-                      ? instance.start
-                      : Effect.fail(new StackError({ operation: "start", message: startFailure })),
+                  start: databaseStart ?? instance.start,
                   ready: Effect.gen(function* () {
                     if (yield* Ref.get(restored)) {
                       const remaining = yield* Ref.getAndUpdate(readyFailures, (value) =>
@@ -88,7 +91,8 @@ const recordingApi = (
                           message: "injected ready failure",
                         });
                     }
-                    yield* instance.ready;
+                    /* An injected start runs no PostgreSQL, so there is nothing to wait for. */
+                    if (databaseStart === undefined) yield* instance.ready;
                   }),
                   restoreSnapshot: (key: string) =>
                     Effect.gen(function* () {
@@ -541,7 +545,13 @@ describe("stack shadow databases", () => {
                 [],
                 0,
                 0,
-                "database-primary failed: PostgreSQL exited with code 1: FATAL:  could not create shared memory segment: No space left on device",
+                Effect.fail(
+                  new StackError({
+                    operation: "start",
+                    message:
+                      "database-primary failed: PostgreSQL exited with code 1: FATAL:  could not create shared memory segment: No space left on device",
+                  }),
+                ),
               ),
               stackCatalogSetupLayer,
               dbConnectionLayer,
@@ -558,6 +568,53 @@ describe("stack shadow databases", () => {
             /`supabase stack list`.*`supabase stack stop --stack <id>`.*`supabase stack prune --dry-run`/,
           ),
         });
+      }).pipe(Effect.scoped, Effect.provide([BunServices.layer, BunCrypto.layer])),
+    120_000,
+  );
+
+  it.live(
+    "points at a host firewall when containers cannot reach the shadow database",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "stack-shadow-firewall-" });
+        const unreachable = new StackCatalogSetupError({
+          message: "containers cannot reach the database through host.supabase.internal:54322",
+          suggestion: "One common cause is a host firewall.",
+        });
+        const automaticPorts: Array<StackCatalogSetupInput["target"]["automaticPort"]> = [];
+        const error = yield* stackWithShadowDatabase(input(fs, path, root), () => Effect.void, {
+          runtime: "native",
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              /* The database never runs; only the setup failure reaches the shadow. */
+              recordingApi([], [], 0, 0, Effect.void),
+              Layer.succeed(StackCatalogSetup, {
+                apply: ({ target }) =>
+                  Effect.sync(() => automaticPorts.push(target.automaticPort)).pipe(
+                    Effect.andThen(Effect.fail(unreachable)),
+                  ),
+              }),
+              dbConnectionLayer,
+              runtimeInfoLayer,
+              mockCommandSettings({ workdir: root, supabaseHome: root }),
+              mockOutput().layer,
+            ),
+          ),
+          Effect.flip,
+        );
+
+        expect(error).toMatchObject({
+          message: unreachable.message,
+          reason: "connect",
+          suggestion: unreachable.suggestion,
+          cause: unreachable,
+        });
+        expect(causeDeclaration(error)).toMatchObject({ has_suggestion: true });
+        /* Every shadow is a new database on a new automatic port that no config setting pins. */
+        expect(automaticPorts).toEqual([undefined]);
       }).pipe(Effect.scoped, Effect.provide([BunServices.layer, BunCrypto.layer])),
     120_000,
   );

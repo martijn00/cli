@@ -25,7 +25,7 @@ import {
 import { loadStackConfig } from "./stack-config.ts";
 import { lockedSelection } from "./stack-lock.ts";
 import { readDbConfig } from "./db-config.read.ts";
-import { catalogDatabaseServices } from "./stack-catalog-setup.ts";
+import { catalogDatabaseServices, catalogSetupSuggestion } from "./stack-catalog-setup.ts";
 import { resolveExperimentalWithProjectEnv } from "./global-flags.ts";
 import {
   applyStackWebhooksOnly,
@@ -61,7 +61,7 @@ const unavailable = (cause: { readonly message: string; readonly suggestion?: st
         cause,
       });
 const startFailed = (cause: { readonly message: string }) => {
-  const suggestion = sharedMemorySuggestion(cause.message);
+  const suggestion = catalogSetupSuggestion(cause) ?? sharedMemorySuggestion(cause.message);
   return new LocalDbRunningError({
     message: `failed to start local database: ${cause.message}`,
     ...(suggestion === undefined ? {} : { suggestion }),
@@ -458,6 +458,8 @@ export const stackEnsurePostgresOnlyStarted = Effect.fn(
         database,
         databaseServices: catalogDatabaseServices(creations),
         selection: config.selection,
+        /* A failure destroys this new database, so a rerun creates another. */
+        automaticPort: "configurable",
       },
       overlay: projectCatalogOverlay(toml, settings.workdir),
       migrations: { workdir: settings.workdir, toml, experimental },

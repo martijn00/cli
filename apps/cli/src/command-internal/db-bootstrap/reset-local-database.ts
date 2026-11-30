@@ -57,7 +57,11 @@ import {
 import { configFileRefOf } from "../config-advice.ts";
 import { loadStackConfig } from "../stack-config.ts";
 import { readSelectionOrBundled } from "../stack-lock.ts";
-import { catalogDatabaseServices, StackCatalogSetup } from "../stack-catalog-setup.ts";
+import {
+  catalogDatabaseServices,
+  catalogSetupSuggestion,
+  StackCatalogSetup,
+} from "../stack-catalog-setup.ts";
 import {
   initializeStackDatabase,
   projectCatalogOverlay,
@@ -100,8 +104,20 @@ const notRunning = () =>
     message: `${aqua("supabase start")} is not running.`,
   });
 
-const resetFailed = (message: string, cause?: unknown) =>
-  new ResetLocalDbFailedError({ message, ...(cause === undefined ? {} : { cause }) });
+const resetFailed = (message: string, cause?: unknown, suggestion?: string) =>
+  new ResetLocalDbFailedError({
+    message,
+    ...(cause === undefined ? {} : { cause }),
+    ...(suggestion === undefined ? {} : { suggestion }),
+  });
+
+/* A catalog failure that carries a remedy stays the cause, and its remedy is forwarded. */
+const catalogFailed = (cause: { readonly message: string }) => {
+  const suggestion = catalogSetupSuggestion(cause);
+  return suggestion === undefined
+    ? resetFailed(cause.message)
+    : resetFailed(cause.message, cause, suggestion);
+};
 
 const suggestionOf = (error: unknown): string | undefined =>
   error instanceof StackStorageUnavailableError ||
@@ -205,6 +221,7 @@ export const resetLocalDatabase = Effect.fn("DbBootstrap.resetLocalDatabase")(fu
         database: opened.value.database,
         databaseServices,
         selection: { ...config.selection, ...Object.fromEntries(savedPins) },
+        automaticPort: "kept",
       },
       overlay: projectCatalogOverlay(toml, workdir),
       migrations: {
@@ -217,7 +234,7 @@ export const resetLocalDatabase = Effect.fn("DbBootstrap.resetLocalDatabase")(fu
       Effect.provideService(StackCatalogSetup, catalog.value),
       Effect.mapError((cause) =>
         !(cause instanceof StackBootstrapError)
-          ? resetFailed(cause.message)
+          ? catalogFailed(cause)
           : cause.reason === "unavailable"
             ? new ResetLocalDbNotRunningError({ message: cause.message })
             : cause.reason === "connect"

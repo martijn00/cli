@@ -24,7 +24,10 @@ import { makeDir } from "./make-dir.ts";
 import { toPostgresURL } from "./postgres-url.ts";
 import { buildLocalDbContainerInputs } from "./db-bootstrap/local-container-inputs.ts";
 import { withShadowDatabase } from "./db-bootstrap/shadow-cache.ts";
-import { shadowRunInputFromLocalContainerInputs } from "./db-bootstrap/shadow-database.ts";
+import {
+  ShadowDbError,
+  shadowRunInputFromLocalContainerInputs,
+} from "./db-bootstrap/shadow-database.ts";
 import { LinkedProjectCache } from "../telemetry/linked-project-cache.service.ts";
 import { TelemetryState } from "../telemetry/telemetry-state.service.ts";
 import {
@@ -60,6 +63,7 @@ import { currentStackBackend, usesStackState } from "./stack-backend.ts";
 import { selectionForRequest } from "./stack-project-selection.ts";
 import { stackRejectNativeDockerDiffEngine } from "./stack-local-database.ts";
 import { stackPrepareShadowSource, stackWithShadowDatabase } from "./stack-shadow.ts";
+import { catalogSetupSuggestion } from "./stack-catalog-setup.ts";
 import type { DbPullFlags as DbPullCommandFlags } from "../commands/db/pull/pull.command.ts";
 import { DbPullDumpError, DbPullWriteError } from "../commands/db/pull/pull.errors.ts";
 import { DbPullInSyncError, DbPullMigrationConflictError } from "./db-pull-run.errors.ts";
@@ -228,7 +232,9 @@ export const runDbPull = Effect.fn("db.pull.run")(function* (
                 isLocal: resolved.isLocal,
                 projectHost: cliSettings.projectHost,
               }) &&
-              isIPv6ConnectivityError(error.message)
+              isIPv6ConnectivityError(error.message) &&
+              /* A local shadow that containers cannot reach says nothing about the hosted target. */
+              !(error instanceof ShadowDbError && catalogSetupSuggestion(error.cause) !== undefined)
             ) {
               const pooler = yield* orNoPoolerFallback(
                 resolver.resolvePoolerFallback(connectionInput),

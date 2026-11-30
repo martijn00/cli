@@ -107,6 +107,13 @@ import { dbPull } from "./pull.handler.ts";
 import { database15, selection } from "../../../../tests/helpers/pins.ts";
 import { seedLock, unbundled } from "../../../../tests/helpers/stack-lock.ts";
 import { projectStateModeLayer } from "../../../shared/config/project-state-mode.ts";
+import type { Stack } from "@supabase/stack/effect";
+import { StackApi } from "../../../command-internal/stack-api.ts";
+import { stackBackendLayer } from "../../../command-internal/stack-backend.ts";
+import {
+  StackCatalogSetup,
+  StackCatalogSetupError,
+} from "../../../command-internal/stack-catalog-setup.ts";
 
 const alwaysReadyHttpClientLayer = Layer.succeed(
   HttpClient.HttpClient,
@@ -2163,6 +2170,56 @@ describe("db pull", () => {
       expect(s.poolerFallbackCalls).toHaveLength(0);
       expect(s.engineCalls.filter((call) => call.operation === "diff")).toHaveLength(1);
     }).pipe(Effect.provide(s.layer));
+  });
+
+  it.effect("a stack shadow that containers cannot reach is not retried through the pooler", () => {
+    const s = setup(tmp.current, {
+      migrations: ["20240101000000"],
+      remoteVersions: ["20240101000000"],
+      yes: true,
+      poolerAvailable: true,
+    });
+    /* psql's own line can carry text the IPv6 check matches, though the hosted target was never dialed. */
+    const unreachable = new StackCatalogSetupError({
+      message:
+        'containers cannot reach the database through host.supabase.internal:54322\npsql: error: connection to server at "host.supabase.internal" (172.17.0.1), port 54322 failed: Network is unreachable',
+      suggestion: "One common cause is a host firewall.",
+    });
+    const database = {
+      id: "shadow-db",
+      service: "database",
+      start: Effect.void,
+      ready: Effect.void,
+      restoreSnapshot: () => Effect.succeed(false),
+    };
+    const stack = {
+      id: "shadow-stack",
+      services: { create: () => Effect.succeed(database) },
+      destroy: Effect.void,
+    } as unknown as Stack;
+    const stackShadow = Layer.mergeAll(
+      stackBackendLayer("stack"),
+      Layer.succeed(StackApi, {
+        create: () => Effect.succeed(stack),
+        open: () => Effect.die("open unused"),
+        discover: () => Effect.die("discover unused"),
+        find: () => Effect.succeed(Option.none()),
+        findDeleted: () => Effect.die("findDeleted unused"),
+      }),
+      Layer.succeed(StackCatalogSetup, { apply: () => Effect.fail(unreachable) }),
+    );
+    return Effect.gen(function* () {
+      const error = yield* dbPull(
+        flags({ remote: REMOTE_LINKED, diffEngine: Option.some("pg-delta") }),
+      ).pipe(Effect.flip);
+      expect(error).toMatchObject({
+        message: unreachable.message,
+        suggestion: unreachable.suggestion,
+      });
+      expect(s.poolerFallbackCalls).toHaveLength(0);
+      expect(streamText(s.out, "stderr")).not.toContain("Retrying via the IPv4 connection pooler");
+      expect(s.engineCalls).toHaveLength(0);
+    }).pipe(Effect.provide(Layer.merge(s.layer, stackShadow)));
   });
 
   it.effect("fails on --declarative with --diff-engine (mutual exclusion)", () => {
