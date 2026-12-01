@@ -2,7 +2,7 @@ Use migrations for every schema change. Read the overview first (`supabase skill
 
 ## The workflow
 
-If the declarative schema directory holds `.sql` files, read "Declarative schemas" first; it names the directory.
+If the declarative schema directory holds `.sql` files, read "Declarative schemas" first.
 
 1. Create the file with `supabase migration new "$MIGRATION_NAME"`. It writes an empty `supabase/migrations/<timestamp>_<name>.sql`. Never create or rename migration files by hand.
 2. Write the SQL into that file.
@@ -56,7 +56,6 @@ Run `supabase migration list --remote="$PROJECT_REF"` first, then match the situ
 
 - `migration fetch` changes no hosted data. It overwrites matching local `<version>_<name>.sql` files with the recorded statements, so comments are lost, without asking. A file with the same version and another name is left alone and can duplicate. Commit or back up `supabase/migrations` first and check `git status` after.
 - `db pull --remote` writes local migration files and records them as applied in the remote history without running the SQL on the hosted database. Before running it, run `supabase db diff --remote="$PROJECT_REF"` (read-only), show the user the SQL (redacted as above), and ask. Only after the user approves, run the pull with `--yes` added. If the diff changed since the user saw it, ask again. "No schema changes found" means there is nothing to pull; the command still exits with an error.
-- `db push --include-all` runs the SQL of the older migrations. Use it only when the user confirms they were never applied.
 - Pass explicit versions to `migration repair`. It edits only the history table and runs no SQL. With no versions it rewrites the whole history table: `--status applied` replaces it with the local files, and `--status reverted` clears it. Never run it without versions.
 - `applied` needs a local file `supabase/migrations/<version>_*.sql` per version and fails without changing anything if one is missing. `reverted` removes the versions from the history.
 - On a hosted target, `migration repair` needs approval: list the versions and the status to the user and ask, then run it once with `--yes` added. Never repeat a repair that succeeded. A local target never asks.
@@ -65,7 +64,7 @@ Run `supabase migration list --remote="$PROJECT_REF"` first, then match the situ
 
 - `supabase db reset` rebuilds the local database from the migrations and runs seeds as the config says. It deletes all local data and needs the running stack. `--no-seed` skips seeds.
 - `--version "$VERSION"` resets up to that version; the file `supabase/migrations/<version>_*.sql` must exist. `--last <n>` leaves out the most recent `n` migrations. The two flags cannot be used together.
-- Never run `db reset --remote` unless the user explicitly asks. It drops every user schema and empties the `auth` tables, so all sign-in accounts are deleted, and still needs approval. Tell the user it destroys hosted data and accounts.
+- Never run `db reset --remote` unless the user explicitly asks. It drops every user schema and empties the `auth` tables, so all sign-in accounts are deleted, and still needs approval.
 
 A local reset deletes all local data. Run it only when the user confirms that data can be discarded:
 
@@ -94,4 +93,4 @@ supabase db pull --remote="$PROJECT_REF" "$MIGRATION_NAME"
 supabase migration repair --status applied "$VERSION" --remote="$PROJECT_REF"
 ```
 
-Set `MIGRATION_NAME`, `PROJECT_REF`, and `VERSION` to real values. Hosted examples follow the rules above.
+Set `MIGRATION_NAME`, `PROJECT_REF`, and `VERSION` to real values.
