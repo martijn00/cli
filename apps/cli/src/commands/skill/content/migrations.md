@@ -1,4 +1,4 @@
-Use migrations for every schema change. Read the overview first (`supabase skill display`) for targeting, credentials, and the approval flow that this topic builds on.
+Use migrations for every schema change. Read the overview first (`supabase skill display`) for targeting, credentials, and approval.
 
 ## The workflow
 
@@ -25,7 +25,7 @@ If the declarative schema directory holds `.sql` files, read "Declarative schema
 - Only after the user approves, run `db push --remote="$PROJECT_REF"` with `--yes` added and exactly the flags of the approved dry run (`--include-seed`, `--include-roles`, `--skip-vault`, `--include-all` as used), minus `--dry-run`. The approval covers every pending migration at once. If the run succeeds, it is done; never repeat a hosted push.
 - Use `db push`, not `migration up --remote`: only `db push` has `--dry-run` and `--skip-vault`.
 - Without `--remote`, `db push` and `migration up` apply locally and never ask for approval.
-- If a push fails, read the error before anything else. Files run one at a time, so earlier ones may already be applied, and a file with its own BEGIN/COMMIT or a no-transaction directive may be partly applied. Run `migration list --remote="$PROJECT_REF"` to see which. Before editing or retrying a migration that may be partly applied, inspect the affected hosted objects with `db query --remote="$PROJECT_REF" --read-only`, tell the user which statements already took effect, and make the fix account for them. Then dry-run and ask the user again. For auth or connection errors, follow the Errors guidance in the overview and do not edit migrations. Never re-run a failing command unchanged.
+- If a push fails, read the error before anything else. Files run one at a time, so earlier ones may already be applied, and a file with its own BEGIN/COMMIT or a no-transaction directive may be partly applied. Run `migration list --remote="$PROJECT_REF"` to see which. Before editing or retrying a migration that may be partly applied, inspect the affected hosted objects with `db query --remote="$PROJECT_REF" --read-only`, tell the user which statements already took effect, and make the fix account for them. Then dry-run and ask the user again. For auth or connection errors, follow the Errors guidance in the overview and do not edit migrations.
 
 ## Passwords for hosted databases
 

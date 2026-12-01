@@ -57,6 +57,7 @@ supabase db query --remote --read-only "select 1"
 ## Topics
 
 - Before running `supabase db query`, run `supabase skill display db-query`.
+- Before starting, stopping, or diagnosing the local stack, run `supabase skill display local-dev`.
 - Before any schema change or migration command, run `supabase skill display migrations`.
 
 ```bash

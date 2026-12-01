@@ -50,7 +50,7 @@ Use `supabase db query` for ad-hoc reads and inspection. Read the overview first
 - For unknown-table or unknown-column errors, list the names first under `--read-only`, then fix the query.
 - If bare `--remote` reports that the project is not linked, ask the user which project to use, then pass `--remote=<ref>`. Run `supabase link <ref>` only when the user wants to set the checkout's default project.
 - "Access token not provided" on a project ref, a branch, or bare `--remote` means the login or token is missing. The suggestion is "Run supabase login first." See the overview. Do not retry in a loop.
-- On a local connection error, run `supabase status`. Run `supabase start` if the stack is stopped; if it is running, diagnose from the driver error. Never restart it in a loop.
+- On a local connection error, run `supabase status`. Run `supabase start` if the stack is stopped; if it is running, diagnose from the driver error. Never restart it in a loop. For recovery steps, run `supabase skill display local-dev`.
 
 ## Examples
 

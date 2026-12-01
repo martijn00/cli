@@ -1,5 +1,6 @@
 import { Option } from "effect";
 import dbQueryBody from "./db-query.md" with { type: "text" };
+import localDevBody from "./local-dev.md" with { type: "text" };
 import migrationsBody from "./migrations.md" with { type: "text" };
 import overviewBody from "./overview.md" with { type: "text" };
 
@@ -15,6 +16,12 @@ export const topics = [
     title: "Running SQL with db query",
     summary: "Run SQL safely against local and hosted databases.",
     body: dbQueryBody,
+  },
+  {
+    slug: "local-dev",
+    title: "Local stack: start, status, stop",
+    summary: "Start, check, and stop the local stack; ports and recovery.",
+    body: localDevBody,
   },
   {
     slug: "migrations",
