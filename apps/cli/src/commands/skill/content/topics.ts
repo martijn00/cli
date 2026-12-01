@@ -20,7 +20,7 @@ export const topics = [
   {
     slug: "local-dev",
     title: "Local stack: start, status, stop",
-    summary: "Start, check, and stop the local stack; ports and recovery.",
+    summary: "Start, check, and stop the local stack.",
     body: localDevBody,
   },
   {

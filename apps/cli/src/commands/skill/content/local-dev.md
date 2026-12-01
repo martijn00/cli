@@ -2,7 +2,7 @@ Rules for the local Supabase stack: `start`, `status`, and `stop`. They take no 
 
 ## When to run each command
 
-- Run `supabase status` first. It shows whether the stack is up and prints the connection values. A success exit means the stack is running.
+- Run `supabase status` first. It shows whether the stack is up and prints the connection values. A success exit means only that the database container is running and healthy. Stopped services are listed on stderr as `Stopped services: [...]` with exit 0. Report that list to the user. Only after the user approves, run `supabase stop` and then `supabase start` once. `start` on a running stack does not recreate stopped services.
 - Run `supabase start` only when `status` reports that the stack is not running. On a running stack it prints that the stack is already running, then the status, and recreates nothing. A stopped stack from an earlier run is recovered by `start` itself.
 - The first `start` pulls images and can take a while. Run it once and wait for it to exit. Do not interrupt it, and never run `start` in a loop or in parallel with `stop` or another `start` for the same project. A second lifecycle command waits for the first one to finish, then fails if the wait runs out.
 - Run `supabase stop` only when the user asks or a recovery step below says so. `stop` keeps the database in a Docker volume, so the data survives the next `start`. Running `stop` on a stack that was never started is harmless.
@@ -13,13 +13,13 @@ Rules for the local Supabase stack: `start`, `status`, and `stop`. They take no 
 
 - Read connection values from `supabase status`. Do not guess ports or keys, and do not copy values from config files, because the effective ports can differ from the config.
 - The values are `API_URL`, `REST_URL`, `GRAPHQL_URL`, `FUNCTIONS_URL`, `STORAGE_S3_URL`, `MCP_URL`, `DB_URL`, `STUDIO_URL`, `MAILPIT_URL`, `PUBLISHABLE_KEY`, `SECRET_KEY`, `ANON_KEY`, `SERVICE_ROLE_KEY`, `JWT_SECRET`, and the `S3_PROTOCOL_*` credentials. A service that is excluded or disabled has no entry. Treat a missing entry as "not running", not as an error.
-- For `KEY=value` lines to load into an environment, run `supabase status -o env`. Detected agents get JSON by default. The overview covers the JSON error envelope.
+- For `KEY=value` lines to load into an environment, run `supabase status -o env`. With the experimental stack backend, `-o` is rejected: use `supabase status --env`, or `--output-format json`. Detected agents get JSON by default. The overview covers the JSON error envelope.
 - `DB_URL` is the local Postgres URL. Use it only for the local database. For SQL, `supabase db query` already targets the local stack, as in the `db-query` topic.
 
 ## When status fails
 
-- `StatusDbInspectError` ("failed to inspect container health … No such container") means the stack was never started for this project. Run `supabase start` once, then `supabase status`.
-- A message that the database container "is not running" means the stack exists but is stopped or crashed. The suggestion says to run `supabase stop` and then `supabase start`. Follow it in that order. The stop removes only the stopped containers, and the data stays in the volume.
+- `StatusDbInspectError` with a "No such container" detail means the stack was never started for this project. Run `supabase start` once, then `supabase status`. With any other detail, Docker is likely not running or not reachable: tell the user to start it, and do not retry until they confirm.
+- A message that the database container "is not running" means the stack exists but is stopped or crashed. `status` gives no suggestion here. Run `supabase start` once. If `start` fails with the same message and a suggestion to run `supabase stop` and then `supabase start`, follow it in that order. The stop removes all of the project's containers, and the data stays in the volume.
 - A message that a container is not healthy means it is running but not ready. Wait for the current `start` to finish, then run `supabase status` once more. If it is still unhealthy, report the container name and reason to the user. Do not restart the stack.
 - A config error names the key that failed to load. Fix that value, or ask the user, then run the command again. Do not delete the `supabase/` directory or the config file.
 
@@ -39,8 +39,8 @@ Rules for the local Supabase stack: `start`, `status`, and `stop`. They take no 
 - `status` with no stack reports `ExperimentalStackStatusError` ("No managed stack exists for the selected project") and the suggestion to start one. Run `supabase start` once.
 - `stop` keeps the data. With no stack it succeeds and reports that none was found. `stop --all` stops every readable managed stack, so get the user's approval first.
 - "The stack is in a partial lifecycle state" means the stack is half stopped. Run `supabase stop`, then `supabase start`, as the suggestion says.
-- "The saved stack cannot adopt these changes" means the config changed in a way the existing stack cannot take. Follow the suggestion. A stop followed by a start applies new ports and keeps the data. The destroy variant permanently deletes local database data, so never run `supabase stack destroy` or `supabase stack prune` without the user's approval.
-- Stack-only flags such as `--stack`, `--runtime`, `--exclude`, and `--eager` are not available without the backend. Run `supabase stack start --help` before using one.
+- "The saved stack cannot adopt these changes" means the config changed in a way the existing stack cannot take. Follow the suggestion. A stop followed by a start applies new ports and keeps the data. Reverting the config keeps the stack and its data too. The destroy variant permanently deletes local database data, so never run `supabase stack destroy` or `supabase stack prune` without the user's approval.
+- Stack-only flags such as `--stack`, `--runtime`, and `--eager` are not available without the backend. `--exclude` exists on both backends, but its values differ (legacy: container keys; stack: capabilities). Check `supabase start --help` before using it, and `supabase stack start --help` for the stack-only flags.
 
 ## Examples
 
