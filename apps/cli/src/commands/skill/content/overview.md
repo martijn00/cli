@@ -58,6 +58,7 @@ supabase db query --remote --read-only "select 1"
 
 - Before running `supabase db query`, run `supabase skill display db-query`.
 - Before any schema change or migration command, run `supabase skill display migrations`.
+- Before running `supabase storage` commands, run `supabase skill display storage`.
 
 ```bash
 supabase skill display migrations

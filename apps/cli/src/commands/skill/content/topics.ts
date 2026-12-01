@@ -2,6 +2,7 @@ import { Option } from "effect";
 import dbQueryBody from "./db-query.md" with { type: "text" };
 import migrationsBody from "./migrations.md" with { type: "text" };
 import overviewBody from "./overview.md" with { type: "text" };
+import storageBody from "./storage.md" with { type: "text" };
 
 export const topics = [
   {
@@ -21,6 +22,12 @@ export const topics = [
     title: "Schema changes and migrations",
     summary: "Create, diff, apply, push, and repair migrations.",
     body: migrationsBody,
+  },
+  {
+    slug: "storage",
+    title: "Managing Storage objects",
+    summary: "List, copy, move, and delete Storage objects.",
+    body: storageBody,
   },
 ] as const;
 
